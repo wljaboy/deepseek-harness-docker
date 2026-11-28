@@ -3,8 +3,8 @@
 # DeepSeek Harness NAS —— 中国大陆一键构建脚本
 #
 # 用法:
-#   ./scripts/build.sh                     # 默认构建 0.1.0-rc.8-cn
-#   DSH_VERSION=0.1.0-rc.8 ./scripts/build.sh   # 跟随官方新版本
+#   ./scripts/build.sh                     # 默认构建 0.2.3-alpha.2-cn
+#   DSH_VERSION=0.2.3-alpha.2 ./scripts/build.sh   # 跟随官方新版本
 #   ./scripts/build.sh --save              # 构建后同时导出 .tar.gz 镜像包
 #
 # 环境变量（均可覆盖）:
@@ -19,14 +19,14 @@
 set -euo pipefail
 
 # ---------- 参数 ----------
-DEFAULT_DSH_VERSION="0.1.0-rc.8"
+DEFAULT_DSH_VERSION="0.2.3-alpha.2"
 IMAGE_NAME="${IMAGE_NAME:-wljaboy/deepseek-harness-nas}"
 APT_MIRROR="${APT_MIRROR:-mirrors.aliyun.com}"
 NPM_REGISTRY="${NPM_REGISTRY:-https://registry.npmmirror.com}"
 PIP_MIRROR="${PIP_MIRROR:-https://pypi.tuna.tsinghua.edu.cn/simple}"
 GH_PROXY="${GH_PROXY:-https://ghfast.top/}"
 SAVE=0
-NODE_IMAGE="node:22-bookworm"
+NODE_IMAGE="node:24.22.3-bookworm"
 
 # Docker Hub 国内镜像源候选（按顺序尝试）
 HUB_MIRRORS=(
@@ -101,7 +101,7 @@ docker_cmd() {
   fi
 }
 
-# ---------- 1. 准备基础镜像 node:22-bookworm ----------
+# ---------- 1. 准备基础镜像 node:24.22.3-bookworm ----------
 ensure_base_image() {
   if docker_cmd image inspect "${NODE_IMAGE}" >/dev/null 2>&1; then
     ok "基础镜像 ${NODE_IMAGE} 已存在，直接使用"
@@ -110,8 +110,8 @@ ensure_base_image() {
   info "拉取基础镜像 ${NODE_IMAGE}（自动尝试国内镜像源）..."
   for M in "${HUB_MIRRORS[@]}"; do
     info "  尝试 ${M} ..."
-    if docker_cmd pull "${M}/library/node:22-bookworm"; then
-      docker_cmd tag "${M}/library/node:22-bookworm" "${NODE_IMAGE}"
+    if docker_cmd pull "${M}/library/${NODE_IMAGE}"; then
+      docker_cmd tag "${M}/library/${NODE_IMAGE}" "${NODE_IMAGE}"
       ok "基础镜像就绪（来源: ${M}）"
       return
     fi

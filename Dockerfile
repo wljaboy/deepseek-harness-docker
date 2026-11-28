@@ -1,6 +1,6 @@
 # ============================================================
 # DeepSeek Harness NAS —— 中国大陆网络加速版
-# 全部组件来自官方渠道：DSH = 官方 npm 包 @deepseek-ai/dsh，Node = 官方 node:22-bookworm，
+# 全部组件来自官方渠道：DSH = 官方 npm 包 @deepseek-ai/dsh，Node = 官方 node:24.22.3-bookworm（dsh 0.2.3+ 要求 Node ^24.22.3），
 # Caddy = 官方 GitHub Release（sha512/256 双重校验）。部署壳（HTTPS+登录）为本仓库原创。
 # 内置国内镜像加速（apt=阿里云、npm=npmmirror、pip=清华、git=ghfast.top 代理、Caddy=gh-proxy 下载），部署后无需额外配置。
 #
@@ -20,9 +20,9 @@
 # DSH 版本号（兜底默认值）
 # - CI 会在检测到上游新版本后自动用 --build-arg DSH_VERSION=<新版本> 触发构建
 # - 本地构建建议直接用 ./scripts/build.sh（已实现自动检测最新版本；也可手动指定 DSH_VERSION）
-ARG DSH_VERSION=0.1.0-rc.8
+ARG DSH_VERSION=0.2.3-alpha.2
 # 基础镜像（国内构建时 build.sh 会自动换成可用镜像源）
-ARG NODE_IMAGE=node:22-bookworm
+ARG NODE_IMAGE=node:24.22.3-bookworm
 # apt 镜像源（默认阿里云；海外构建可传 deb.debian.org 保持官方源）
 ARG APT_MIRROR=mirrors.aliyun.com
 # npm 构建期安装源（默认 npmmirror；CI 海外构建可传官方源避免镜像同步延迟）
@@ -79,7 +79,7 @@ RUN npm config set registry "${NPM_REGISTRY}" --location=global; \
 # 兼容未来升级 Node 24/26（npm 10 下自动跳过，不影响当前构建）
 RUN major="$(npm --version | cut -d. -f1)"; \
     if [ "${major}" -ge 11 ] 2>/dev/null; then \
-      npm config set allow-scripts "@deepseek-ai/dsh-subprocess-local,koffi,node-pty,@google/genai,protobufjs" --location=global; \
+      npm config set allow-scripts "@deepseek-ai/dsh-subprocess-local,koffi,node-pty,@google/genai,protobufjs,pnpm" --location=global; \
     fi
 
 # ---- 3. 构建期 git clone GitHub 加速（可选）----

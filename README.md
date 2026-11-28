@@ -431,7 +431,7 @@ docker compose down
 | 组件 | 来源 | 许可证 |
 | --- | --- | --- |
 | DeepSeek Harness | 官方 npm 包 `@deepseek-ai/dsh`（[deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness)） | MIT |
-| Node.js 22 | 官方 `node:22-bookworm` 镜像 | MIT / BSD |
+| Node.js 24 | 官方 `node:24.22.3-bookworm` 镜像（dsh 0.2.3+ 最低要求 24.22.3） | MIT / BSD |
 | Caddy | 官方 GitHub Release（官方 checksums 双重校验） | Apache-2.0 |
 | 部署壳（HTTPS/登录/持久化） | 本仓库原创实现 | 见 LICENSE |
 

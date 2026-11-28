@@ -18,9 +18,16 @@ dsh web authentication required; reopen the URL printed by dsh web.
 
 ## 二、补丁机制
 
-修改官方 `@deepseek-ai/dsh-client-connection` 的 `BrowserAuth.authorizeIndex`：当首页
-请求的 Host 为**回环地址**（即经 Caddy 转发进来的请求）且**无有效会话 Cookie** 时，
-自动签发与 `?token=` 等价的会话 Cookie，并 303 到干净 `/`。
+补丁按官方代码结构自动分派（当前 v4）：
+
+- **dsh <= 0.2.2.x**：修改 `@deepseek-ai/dsh-client-connection` 的
+  `BrowserAuth.authorizeIndex`——回环 Host 且无有效会话 Cookie 时，自动签发与
+  `?token=` 等价的会话 Cookie，并 303 到干净 `/`。
+- **dsh >= 0.2.3.x**：认证 provider 迁到 `@deepseek-ai/dsh-host-authentication-token`，
+  首页由 `host-webserver` 的 `auth:'required'` 门禁处理，token 只在
+  `webserver/request` 钩子里被消费。补丁改为在该插件注册的
+  `connection.authentication.authenticate` 中，对回环 Host 直接放行 owner peer
+  （等价于持有效 Cookie），无需签发 Cookie。
 
 安全边界保持不变：
 
@@ -47,10 +54,14 @@ dsh web authentication required; reopen the URL printed by dsh web.
 
 ## 四、不变式与回归判据（已编码为工具自检）
 
-打补丁后的 `authorizeIndex` 必须满足：
+按补丁路径分别自检：
 
-1. 官方短路行 `if (this.isAuthenticated(req)) return true;` **恰好 1 处**；
-2. 且位于自动签发块（`// [dsh-nas patch v2] ...` 注释）**之前**。
+- legacy(v3，`client-connection`)：官方短路行
+  `if (this.isAuthenticated(req)) return true;` **恰好 1 处**，且位于自动签发块
+  （`// [dsh-nas patch v3] ...` 注释）**之前**；
+- registry(v4，`host-authentication-token`)：Cookie 短路行
+  `if (auth.isAuthenticated(request, secure)) return peer;` **恰好 1 处**，
+  且位于回环放行块（`// [dsh-nas patch v4] ...` 注释）**之前**。
 
 回归判据（浏览器行为）：
 
@@ -66,7 +77,8 @@ dsh web authentication required; reopen the URL printed by dsh web.
 补丁对官方代码结构敏感（fail-loud 设计）：
 
 1. 官方 dsh 出新版（alpha/rc）后，若 `docker build` 在步骤 4.6 失败并提示
-   "未命中预期尾段 / 找不到标识符"，说明官方改了 `client-connection` 代码，
+   "未命中预期尾段 / 找不到标识符"，说明官方改了认证实现（v4 起优先看
+   `dsh-host-authentication-token`，旧版看 `dsh-client-connection`），
    **不要**简单跳过补丁，应按报错更新 `web-tokenless-patch.mjs` 的匹配逻辑；
 2. 更新后务必跑一次回归：见下文"本地验证"；
 3. `v1` 旧补丁无法被 `v2` 原位升级（会显式报错）：先 `restore` 还原官方原版，
@@ -82,10 +94,13 @@ node /opt/dsh-web-tokenless/apply.mjs status     # patched / pristine
 node /opt/dsh-web-tokenless/apply.mjs apply
 node /opt/dsh-web-tokenless/apply.mjs restore
 
-# 行为回归（curl 等价浏览器两步）：
-#   第 1 步：curl -c jar http://127.0.0.1:3080/           → 303 + Set-Cookie
-#   第 2 步：curl -b jar -L http://127.0.0.1:3080/        → 200，重定向数 = 1
+# 行为回归：
+#   legacy(v3)：第 1 步 curl -c jar http://127.0.0.1:3080/     → 303 + Set-Cookie
+#               第 2 步 curl -b jar -L http://127.0.0.1:3080/  → 200，重定向数 = 1
+#   registry(v4)：无 Cookie 的 curl http://127.0.0.1:3080/     → 200（直接放行）
+#                 非回环 Host（如 -H 'Host: example.com'）      → 401
 ```
 
-> 对官方新版本做离线预检：`npm pack @deepseek-ai/dsh-client-connection@<版本>`，
-> 用 `DSH_NPM_ROOT` 指向一个模拟 npm 全局目录跑 `apply`，再核对短路行与结构。
+> 对官方新版本做离线预检：`npm pack @deepseek-ai/dsh-client-connection@<版本>`
+> 与 `npm pack @deepseek-ai/dsh-host-authentication-token@<版本>`，用 `DSH_NPM_ROOT`
+> 指向一个模拟 npm 全局目录跑 `apply`，再核对短路行与结构。

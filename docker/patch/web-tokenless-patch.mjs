@@ -8,13 +8,17 @@
 //   本部署的入口已有 Caddy HTTPS + Basic Auth 登录（见 docker/caddy/Caddyfile，
 //   reverse_proxy 会把 Host/Origin 改写为 127.0.0.1:3080），这层“每设备 token”是多余摩擦。
 //
-// 补丁做什么
-//   修改官方包 @deepseek-ai/dsh-client-connection 的 BrowserAuth.authorizeIndex：
-//   当首页请求的 Host 为回环地址（即经 Caddy 转发进来的请求）且无会话 Cookie 时，
-//   自动签发与 ?token= 等价的会话 Cookie 并 302 到干净 "/"。
+// 补丁做什么（按官方代码结构自动分派）
+//   A. dsh <= 0.2.2.x：认证代码在 @deepseek-ai/dsh-client-connection 的 BrowserAuth.authorizeIndex。
+//      修改该方法：回环 Host 且无会话 Cookie 时，自动签发与 ?token= 等价的会话 Cookie 并 303。
+//   B. dsh >= 0.2.3.x：认证 provider 已迁到 @deepseek-ai/dsh-host-authentication-token。
+//      首页由 host-webserver 的 auth:'required' 门禁 + frontend-static 处理；token 只在
+//      webserver/request 钩子里被消费，因此只改 authorizeIndex 已不再生效。
+//      改为在该插件注册的 connection.authentication.authenticate 里，对回环 Host 直接放行
+//      owner peer（等价于持有效 Cookie），无需签发 Cookie。
 //   - 效果：新设备经 Caddy 登录后直接打开网址即进 GUI，不再需要 token。
-//   - 安全边界保留：非回环 Host（直连/公网主机名）仍要求 token；
-//     /api 仍需会话 Cookie（首访自动获得）；Caddy Basic Auth 不变。
+//   - 安全边界保留：非回环 Host（直连/公网主机名）仍要求 token/Cookie；
+//     回环 Host 只可能来自容器内 Caddy（dsh web 绑 127.0.0.1，3080 不对外发布）。
 //   - 老设备已存的 Cookie 仍有效（签名密钥持久化，重启不丢）。
 //
 // 版本适配记录：
@@ -23,15 +27,17 @@
 //           authorizeIndex/isAuthenticated 增加 secure 形参；
 //           sessionCookie 增加第 5 个实参 secure；
 //           无 token 分支的 303 目标由 "/" 改为目录相对 "./"。
+//   v4    → dsh 0.2.3+：BrowserAuth 迁至 dsh-host-authentication-token，
+//           新增 connection.authentication provider 注册；改为 provider 级回环放行。
 //
 // 设计原则：构建期硬校验（fail loud）。
 //   dsh 为 npm 预发布（alpha/rc），官方改动代码后本补丁必须同步跟进。
 //   匹配失败时本工具以非零退出，docker build 直接失败——绝不静默产出未打补丁的镜像。
 //
 // 补丁不变式（自动自检，勿删）：
-//   apply 写入后必须同时满足：
-//     1) 官方短路行 `if (this.isAuthenticated(req)) return true;` 恰好保留 1 处；
-//     2) 且其位置在自动签发块（MARKER 注释）之前。
+//   legacy(v3)：短路行 `if (this.isAuthenticated(req)) return true;` 恰好 1 处，且在注入块之前。
+//   registry(v4)：Cookie 短路行 `if (auth.isAuthenticated(request, secure)) return peer;`
+//                 恰好 1 处，且在回环放行块之前——已有 Cookie 的请求仍走官方校验。
 //   历史教训（v1→v2）：v1 用整体替换尾段时误删了该短路行，导致每个已带有效会话
 //   Cookie 的首页请求仍被当作未认证，反复重签 Cookie + 303 -> "/"，浏览器报
 //   ERR_TOO_MANY_REDIRECTS。回归判据：带 Cookie 的第二次 GET / 必须返回 200
@@ -52,14 +58,16 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 
 const require = createRequire(import.meta.url);
-const MARKER = "// [dsh-nas patch v3] Auto-grant loopback-Host index requests";
+const MARKER_V3 = "// [dsh-nas patch v3] Auto-grant loopback-Host index requests";
+const MARKER_V4 = "// [dsh-nas patch v4] Auto-admit loopback-Host requests without a launch cookie";
+const MARKERS = [MARKER_V3, MARKER_V4];
 
 // authorizeIndex 无 token 分支的尾段（语义锚点）。命中后在其后插入自动签发块。
 // 格式容错：允许任意 [ \t]* 缩进（当前官方包为两个制表符；未来重排为空格也能命中）。
 const TAIL_RE = /\n([ \t]*)if \(this\.isAuthenticated\(req, secure\)\) return true;\n[ \t]*this\.writeUnauthorized\(req, res\);\n[ \t]*return false;/u;
 
 // 插入的代码块依赖这些标识符（均在同一 bundle 内定义）。改名/移除则视为官方大改，报错。
-const REQUIRED_IDENTIFIERS = [
+const REQUIRED_IDENTIFIERS_LEGACY = [
   "authorizeIndex",
   "requestAudience",
   "isLoopbackHostname",
@@ -71,6 +79,21 @@ const REQUIRED_IDENTIFIERS = [
   "COOKIE_PAYLOAD_VERSION",
   "maxAgeMilliseconds"
 ];
+
+// ---- registry target (dsh >= 0.2.3.x): authentication provider ----
+// 官方 provider 在当前版本的收尾两行。命中后把最后一行 return 替换为
+// “API 凭证优先 → 回环 Host 放行 owner peer → 其余拒绝”。
+const REGISTRY_TAIL_RE = /([ \t]*)const id = auth\.authenticateApi\(request, secure\);\n[ \t]*return id === void 0 \? void 0 : apiPeers\.get\(id\);/u;
+const REGISTRY_COOKIE_SHORT_CIRCUIT = "if (auth.isAuthenticated(request, secure)) return peer;";
+const REQUIRED_IDENTIFIERS_REGISTRY = [
+  "authentication.register",
+  "authenticateApi",
+  "isAuthenticated",
+  "apiPeers"
+];
+
+const LEGACY_PACKAGE = "@deepseek-ai/dsh-client-connection";
+const REGISTRY_PACKAGE = "@deepseek-ai/dsh-host-authentication-token";
 
 function indentBlock(indent) {
   const i = indent; // 尾部 if 所在行的缩进（如两个制表符）
@@ -111,6 +134,34 @@ function indentBlock(indent) {
   );
 }
 
+function registryBlock(indent) {
+  const i = indent;
+  return (
+    `${i}// [dsh-nas patch v4] Auto-admit loopback-Host requests without a launch cookie:\n` +
+    `${i}// the deployment TLS reverse proxy rewrites Host to 127.0.0.1:3080 before\n` +
+    `${i}// dsh web sees the request, so treating loopback authority as the owner is\n` +
+    `${i}// equivalent to a valid ?token= session cookie for this deployment. Non-loopback\n` +
+    `${i}// authorities still fall through to the official rejection path.\n` +
+    `${i}const dshNasHeaders = request.headers;\n` +
+    `${i}const dshNasRawHost = dshNasHeaders && typeof dshNasHeaders.get === "function" ? dshNasHeaders.get("host") : dshNasHeaders && dshNasHeaders.host;\n` +
+    `${i}const dshNasAuthority = Array.isArray(dshNasRawHost) ? dshNasRawHost[0] : dshNasRawHost;\n` +
+    `${i}if (typeof dshNasAuthority === "string") {\n` +
+    `${i}\tlet dshNasHostname = dshNasAuthority;\n` +
+    `${i}\tif (dshNasHostname.startsWith("[")) {\n` +
+    `${i}\t\tconst close = dshNasHostname.indexOf("]");\n` +
+    `${i}\t\tdshNasHostname = close === -1 ? dshNasHostname : dshNasHostname.slice(1, close);\n` +
+    `${i}\t} else {\n` +
+    `${i}\t\tconst colon = dshNasHostname.indexOf(":");\n` +
+    `${i}\t\tif (colon !== -1) dshNasHostname = dshNasHostname.slice(0, colon);\n` +
+    `${i}\t}\n` +
+    `${i}\tconst dshNasParts = dshNasHostname.split(".");\n` +
+    `${i}\tconst dshNasLoopbackV4 = dshNasParts.length === 4 && dshNasParts[0] === "127" && dshNasParts.every((part) => part.length > 0 && part.length <= 3 && Number(part) <= 255 && String(Number(part)) === part);\n` +
+    `${i}\tif (dshNasHostname === "localhost" || dshNasHostname === "::1" || dshNasLoopbackV4) return peer;\n` +
+    `${i}}\n` +
+    `${i}return void 0;`
+  );
+}
+
 function npmRoot() {
   if (process.env.DSH_NPM_ROOT) return process.env.DSH_NPM_ROOT;
   // node 位于 <prefix>/bin/node => 全局模块根 <prefix>/lib/node_modules
@@ -130,14 +181,38 @@ function resolveTarget() {
   } catch {
     /* 版本号仅用于诊断 */
   }
-  let target;
-  try {
-    // 从 dsh 包自身解析 client-connection（无论 npm 把它装在其 node_modules 还是提升到全局根）
-    target = require.resolve("@deepseek-ai/dsh-client-connection", { paths: [dshDir] });
-  } catch {
-    throw new Error(`在 dsh@${version} 下解析不到 @deepseek-ai/dsh-client-connection。`);
+
+  // dsh 0.2.3+：认证在 dsh-host-authentication-token 的 authentication provider 里。
+  // 该包可能被 npm 提升到全局根，用 paths:[dshDir] 让 Node 沿父目录查找。
+  const registry = resolveFrom(dshDir, REGISTRY_PACKAGE);
+  if (registry !== undefined) {
+    const src = readFileSync(registry, "utf8");
+    if (src.includes("authentication.register") && src.includes("authenticateApi")) {
+      return { kind: "registry", target: registry, version, dshDir };
+    }
   }
-  return { target, version, dshDir };
+
+  // dsh <= 0.2.2.x：认证在 dsh-client-connection 的 BrowserAuth 里。
+  const legacy = resolveFrom(dshDir, LEGACY_PACKAGE);
+  if (legacy !== undefined) {
+    const src = readFileSync(legacy, "utf8");
+    if (src.includes("authorizeIndex")) {
+      return { kind: "legacy", target: legacy, version, dshDir };
+    }
+  }
+
+  throw new Error(
+    `在 dsh@${version} 下找不到可打补丁的认证实现（已尝试 ${REGISTRY_PACKAGE} 与 ${LEGACY_PACKAGE}）。\n` +
+    `官方代码结构可能已大改，需更新本补丁（docker/patch/web-tokenless-patch.mjs）。`
+  );
+}
+
+function resolveFrom(dshDir, name) {
+  try {
+    return require.resolve(name, { paths: [dshDir] });
+  } catch {
+    return undefined;
+  }
 }
 
 function checkSyntax(file) {
@@ -147,10 +222,10 @@ function checkSyntax(file) {
   }
 }
 
-function assertIdentifiers(src) {
-  const missing = REQUIRED_IDENTIFIERS.filter((id) => !src.includes(id));
+function assertIdentifiers(src, identifiers, label) {
+  const missing = identifiers.filter((id) => !src.includes(id));
   if (missing.length > 0) {
-    throw new Error(`dsh-client-connection 代码结构已变化：找不到标识符 ${missing.join(", ")}。\n本补丁需随官方 dsh 版本更新，请对照 docker/patch/web-tokenless-patch.mjs 调整。`);
+    throw new Error(`${label} 代码结构已变化：找不到标识符 ${missing.join(", ")}。\n本补丁需随官方 dsh 版本更新，请对照 docker/patch/web-tokenless-patch.mjs 调整。`);
   }
 }
 
@@ -169,26 +244,30 @@ function assertPatchInvariant(patched) {
     );
   }
   const scIndex = patched.indexOf(SHORT_CIRCUIT);
-  const markerIndex = patched.indexOf(MARKER);
+  const markerIndex = patched.indexOf(MARKER_V3);
   if (markerIndex === -1 || scIndex > markerIndex) {
     throw new Error(
-      `补丁不变式校验失败：短路行必须在自动签发块（${MARKER}）之前。未写入任何修改。`
+      `补丁不变式校验失败：短路行必须在自动签发块（${MARKER_V3}）之前。未写入任何修改。`
     );
   }
 }
 
-function doApply(target, version) {
+function snapshotAndWrite(target, patched) {
+  // 首次 apply 时在旁边留一份官方原版快照，供 restore 使用
+  const snapshot = `${target}.pristine`;
+  if (!existsSync(snapshot)) {
+    copyFileSync(target, snapshot);
+    console.log(`[web-tokenless] 已保存官方原版快照: ${snapshot}`);
+  }
+  writeFileSync(target, patched, "utf8");
+  checkSyntax(target);
+}
+
+function applyLegacy(info) {
+  const { target, version } = info;
   const src = readFileSync(target, "utf8");
-  if (src.includes(MARKER)) {
-    console.log(`[web-tokenless] 已打过补丁（幂等跳过）: ${target}`);
-    return;
-  }
-  if (src.includes(V1_MARKER) && !src.includes(MARKER)) {
-    throw new Error(
-      `检测到 v1 旧版补丁残留（${target}）。v2 无法原位升级：请先执行 restore 还原官方原版，再重新 apply。`
-    );
-  }
-  assertIdentifiers(src);
+  const SHORT_CIRCUIT = "if (this.isAuthenticated(req)) return true;";
+  assertIdentifiers(src, REQUIRED_IDENTIFIERS_LEGACY, "dsh-client-connection");
   const match = TAIL_RE.exec(src);
   if (match === null) {
     throw new Error(
@@ -207,16 +286,62 @@ function doApply(target, version) {
     indentBlock(indent) +
     src.slice(end);
   assertPatchInvariant(patched); // 写入前自检（短路保留且位于注入块之前）
+  snapshotAndWrite(target, patched);
+  console.log(`[web-tokenless] 补丁已应用（v3 路径）: ${target}（dsh@${version}）`);
+}
 
-  // 首次 apply 时在旁边留一份官方原版快照，供 restore 使用
-  const snapshot = `${target}.pristine`;
-  if (!existsSync(snapshot)) {
-    copyFileSync(target, snapshot);
-    console.log(`[web-tokenless] 已保存官方原版快照: ${snapshot}`);
+function applyRegistry(info) {
+  const { target, version } = info;
+  const src = readFileSync(target, "utf8");
+  assertIdentifiers(src, REQUIRED_IDENTIFIERS_REGISTRY, "dsh-host-authentication-token");
+  const match = REGISTRY_TAIL_RE.exec(src);
+  if (match === null) {
+    throw new Error(
+      `dsh@${version} 的 host-authentication-token provider 未命中预期尾段（authenticateApi/apiPeers）。\n` +
+      `官方代码结构可能已变化，需更新本补丁（docker/patch/web-tokenless-patch.mjs）。未做任何修改。`
+    );
   }
-  writeFileSync(target, patched, "utf8");
-  checkSyntax(target);
-  console.log(`[web-tokenless] 补丁已应用: ${target}（dsh@${version}）`);
+  const indent = match[1];
+  const start = match.index;
+  const end = match.index + match[0].length;
+  const patched =
+    src.slice(0, start) +
+    `${indent}const id = auth.authenticateApi(request, secure);\n` +
+    `${indent}if (id !== void 0) return apiPeers.get(id);\n` +
+    registryBlock(indent) +
+    src.slice(end);
+  const count = patched.split(REGISTRY_COOKIE_SHORT_CIRCUIT).length - 1;
+  if (count !== 1) {
+    throw new Error(
+      `补丁不变式校验失败：Cookie 短路行 \`${REGISTRY_COOKIE_SHORT_CIRCUIT}\` 出现 ${String(count)} 次（应为恰好 1 次）。未写入任何修改。`
+    );
+  }
+  const scIndex = patched.indexOf(REGISTRY_COOKIE_SHORT_CIRCUIT);
+  const markerIndex = patched.indexOf(MARKER_V4);
+  if (markerIndex === -1 || scIndex > markerIndex) {
+    throw new Error(`补丁不变式校验失败：Cookie 短路行必须在回环放行块（${MARKER_V4}）之前。未写入任何修改。`);
+  }
+  if (patched.split(MARKER_V4).length - 1 !== 1) {
+    throw new Error(`${MARKER_V4} 出现次数不为 1。未写入任何修改。`);
+  }
+  snapshotAndWrite(target, patched);
+  console.log(`[web-tokenless] 补丁已应用（v4 路径）: ${target}（dsh@${version}）`);
+}
+
+function doApply(info) {
+  const src = readFileSync(info.target, "utf8");
+  const existing = MARKERS.find((m) => src.includes(m));
+  if (existing !== undefined) {
+    console.log(`[web-tokenless] 已打过补丁（幂等跳过，${existing.split("]")[0]}]）: ${info.target}`);
+    return;
+  }
+  if (src.includes(V1_MARKER)) {
+    throw new Error(
+      `检测到 v1 旧版补丁残留（${info.target}）。无法原位升级：请先执行 restore 还原官方原版，再重新 apply。`
+    );
+  }
+  if (info.kind === "registry") applyRegistry(info);
+  else applyLegacy(info);
   console.log("[web-tokenless] 重启 dsh web 后生效；还原: node <本脚本> restore");
 }
 
@@ -230,26 +355,26 @@ function doStatus() {
     return;
   }
   const src = readFileSync(info.target, "utf8");
-  const state = src.includes(MARKER) ? "patched (已打补丁)" : "pristine (官方原版)";
-  console.log(`[web-tokenless] ${info.target}（dsh@${info.version}）: ${state}`);
+  const marker = MARKERS.find((m) => src.includes(m));
+  const state = marker === undefined ? "pristine (官方原版)" : `patched (${marker.split("]")[0]}] 已打补丁)`;
+  console.log(`[web-tokenless] ${info.target}（${info.kind}，dsh@${info.version}）: ${state}`);
 }
 
 function doRestore() {
-  const { target, version } = resolveTarget();
-  const snapshot = `${target}.pristine`;
+  const info = resolveTarget();
+  const snapshot = `${info.target}.pristine`;
   if (!existsSync(snapshot)) {
     throw new Error(`找不到官方原版快照 ${snapshot}——请先 install 官方 dsh 或删除后重新安装，再执行 apply。`);
   }
-  copyFileSync(snapshot, target);
-  checkSyntax(target);
-  console.log(`[web-tokenless] 已还原官方原版: ${target}（dsh@${version}）。重启 dsh web 后生效。`);
+  copyFileSync(snapshot, info.target);
+  checkSyntax(info.target);
+  console.log(`[web-tokenless] 已还原官方原版: ${info.target}（dsh@${info.version}）。重启 dsh web 后生效。`);
 }
 
 const cmd = process.argv[2] ?? "status";
 try {
   if (cmd === "apply") {
-    const { target, version } = resolveTarget();
-    doApply(target, version);
+    doApply(resolveTarget());
   } else if (cmd === "status") {
     doStatus();
   } else if (cmd === "restore") {
