@@ -3,8 +3,8 @@
 # DeepSeek Harness NAS —— 中国大陆一键构建脚本
 #
 # 用法:
-#   ./scripts/build.sh                     # 默认构建 0.2.3-alpha.2-cn
-#   DSH_VERSION=0.2.3-alpha.2 ./scripts/build.sh   # 跟随官方新版本
+#   ./scripts/build.sh                     # 默认构建 0.3.0-rc.4-cn
+#   DSH_VERSION=0.3.0-rc.4 ./scripts/build.sh   # 跟随官方新版本
 #   ./scripts/build.sh --save              # 构建后同时导出 .tar.gz 镜像包
 #
 # 环境变量（均可覆盖）:
@@ -19,7 +19,7 @@
 set -euo pipefail
 
 # ---------- 参数 ----------
-DEFAULT_DSH_VERSION="0.2.3-alpha.2"
+DEFAULT_DSH_VERSION="0.3.0-rc.4"
 IMAGE_NAME="${IMAGE_NAME:-wljaboy/deepseek-harness-nas}"
 APT_MIRROR="${APT_MIRROR:-mirrors.aliyun.com}"
 NPM_REGISTRY="${NPM_REGISTRY:-https://registry.npmmirror.com}"

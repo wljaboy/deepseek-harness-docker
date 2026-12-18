@@ -29,6 +29,8 @@
 //           无 token 分支的 303 目标由 "/" 改为目录相对 "./"。
 //   v4    → dsh 0.2.3+：BrowserAuth 迁至 dsh-host-authentication-token，
 //           新增 connection.authentication provider 注册；改为 provider 级回环放行。
+//   v5    → dsh 0.3.x：provider 改用 authenticateBrowser + peers.admit，
+//           移除 isAuthenticated；改用专用的 loopback owner peer 放行。
 //
 // 设计原则：构建期硬校验（fail loud）。
 //   dsh 为 npm 预发布（alpha/rc），官方改动代码后本补丁必须同步跟进。
@@ -60,7 +62,8 @@ import { dirname, join } from "node:path";
 const require = createRequire(import.meta.url);
 const MARKER_V3 = "// [dsh-nas patch v3] Auto-grant loopback-Host index requests";
 const MARKER_V4 = "// [dsh-nas patch v4] Auto-admit loopback-Host requests without a launch cookie";
-const MARKERS = [MARKER_V3, MARKER_V4];
+const MARKER_V5 = "// [dsh-nas patch v5] Auto-admit loopback-Host requests without a launch cookie:";
+const MARKERS = [MARKER_V3, MARKER_V4, MARKER_V5];
 
 // authorizeIndex 无 token 分支的尾段（语义锚点）。命中后在其后插入自动签发块。
 // 格式容错：允许任意 [ \t]* 缩进（当前官方包为两个制表符；未来重排为空格也能命中）。
@@ -91,6 +94,15 @@ const REQUIRED_IDENTIFIERS_REGISTRY = [
   "isAuthenticated",
   "apiPeers"
 ];
+const REQUIRED_IDENTIFIERS_REGISTRY_V5 = [
+  "authentication.register",
+  "authenticateBrowser",
+  "peers.admit",
+  "authenticateApi",
+  "apiPeers",
+  "createPeer"
+];
+const REGISTRY_V5_BROWSER_SHORT_CIRCUIT = "if (browser !== void 0) return peers.admit(request, browser, browserDeviceIdentity(browser, request, secure));";
 
 const LEGACY_PACKAGE = "@deepseek-ai/dsh-client-connection";
 const REGISTRY_PACKAGE = "@deepseek-ai/dsh-host-authentication-token";
@@ -157,6 +169,34 @@ function registryBlock(indent) {
     `${i}\tconst dshNasParts = dshNasHostname.split(".");\n` +
     `${i}\tconst dshNasLoopbackV4 = dshNasParts.length === 4 && dshNasParts[0] === "127" && dshNasParts.every((part) => part.length > 0 && part.length <= 3 && Number(part) <= 255 && String(Number(part)) === part);\n` +
     `${i}\tif (dshNasHostname === "localhost" || dshNasHostname === "::1" || dshNasLoopbackV4) return peer;\n` +
+    `${i}}\n` +
+    `${i}return void 0;`
+  );
+}
+
+function registryBlockV5(indent) {
+  const i = indent;
+  return (
+    `${i}// [dsh-nas patch v5] Auto-admit loopback-Host requests without a launch cookie:\n` +
+    `${i}// the deployment TLS reverse proxy rewrites Host to 127.0.0.1:3080 before\n` +
+    `${i}// dsh web sees the request, so treating loopback authority as the owner is\n` +
+    `${i}// equivalent to a valid ?token= session cookie for this deployment. Non-loopback\n` +
+    `${i}// authorities still fall through to the official rejection path.\n` +
+    `${i}const dshNasHeaders = request.headers;\n` +
+    `${i}const dshNasRawHost = dshNasHeaders && typeof dshNasHeaders.get === "function" ? dshNasHeaders.get("host") : dshNasHeaders && dshNasHeaders.host;\n` +
+    `${i}const dshNasAuthority = Array.isArray(dshNasRawHost) ? dshNasRawHost[0] : dshNasRawHost;\n` +
+    `${i}if (typeof dshNasAuthority === "string") {\n` +
+    `${i}\tlet dshNasHostname = dshNasAuthority;\n` +
+    `${i}\tif (dshNasHostname.startsWith("[")) {\n` +
+    `${i}\t\tconst close = dshNasHostname.indexOf("]");\n` +
+    `${i}\t\tdshNasHostname = close === -1 ? dshNasHostname : dshNasHostname.slice(1, close);\n` +
+    `${i}\t} else {\n` +
+    `${i}\t\tconst colon = dshNasHostname.indexOf(":");\n` +
+    `${i}\t\tif (colon !== -1) dshNasHostname = dshNasHostname.slice(0, colon);\n` +
+    `${i}\t}\n` +
+    `${i}\tconst dshNasParts = dshNasHostname.split(".");\n` +
+    `${i}\tconst dshNasLoopbackV4 = dshNasParts.length === 4 && dshNasParts[0] === "127" && dshNasParts.every((part) => part.length > 0 && part.length <= 3 && Number(part) <= 255 && String(Number(part)) === part);\n` +
+    `${i}\tif (dshNasHostname === "localhost" || dshNasHostname === "::1" || dshNasLoopbackV4) return dshNasLoopbackPeer;\n` +
     `${i}}\n` +
     `${i}return void 0;`
   );
@@ -293,6 +333,10 @@ function applyLegacy(info) {
 function applyRegistry(info) {
   const { target, version } = info;
   const src = readFileSync(target, "utf8");
+  if (src.includes("authenticateBrowser") && src.includes("peers.admit")) {
+    applyRegistryV5(info, src);
+    return;
+  }
   assertIdentifiers(src, REQUIRED_IDENTIFIERS_REGISTRY, "dsh-host-authentication-token");
   const match = REGISTRY_TAIL_RE.exec(src);
   if (match === null) {
@@ -326,6 +370,59 @@ function applyRegistry(info) {
   }
   snapshotAndWrite(target, patched);
   console.log(`[web-tokenless] 补丁已应用（v4 路径）: ${target}（dsh@${version}）`);
+}
+
+function applyRegistryV5(info, src) {
+  const { target, version } = info;
+  assertIdentifiers(src, REQUIRED_IDENTIFIERS_REGISTRY_V5, "dsh-host-authentication-token");
+  const match = REGISTRY_TAIL_RE.exec(src);
+  if (match === null) {
+    throw new Error(
+      `dsh@${version} 的 host-authentication-token provider 未命中预期尾段（authenticateApi/apiPeers）。\n` +
+      `官方代码结构可能已变化，需更新本补丁（docker/patch/web-tokenless-patch.mjs）。未做任何修改。`
+    );
+  }
+  const indent = match[1];
+  const start = match.index;
+  const end = match.index + match[0].length;
+  let patched =
+    src.slice(0, start) +
+    `${indent}const id = auth.authenticateApi(request, secure);\n` +
+    `${indent}if (id !== void 0) return apiPeers.get(id);\n` +
+    registryBlockV5(indent) +
+    src.slice(end);
+  const count = patched.split(REGISTRY_V5_BROWSER_SHORT_CIRCUIT).length - 1;
+  if (count !== 1) {
+    throw new Error(
+      `补丁不变式校验失败：浏览器 Cookie 短路行 \`${REGISTRY_V5_BROWSER_SHORT_CIRCUIT}\` 出现 ${String(count)} 次（应为恰好 1 次）。未写入任何修改。`
+    );
+  }
+  const scIndex = patched.indexOf(REGISTRY_V5_BROWSER_SHORT_CIRCUIT);
+  const markerIndex = patched.indexOf(MARKER_V5);
+  if (markerIndex === -1 || scIndex > markerIndex) {
+    throw new Error(`补丁不变式校验失败：浏览器 Cookie 短路行必须在回环放行块（${MARKER_V5}）之前。未写入任何修改。`);
+  }
+  if (patched.split(MARKER_V5).length - 1 !== 1) {
+    throw new Error(`${MARKER_V5} 出现次数不为 1。未写入任何修改。`);
+  }
+  const apiPeersLine = "const apiPeers = /* @__PURE__ */ new Map();";
+  if (patched.split(apiPeersLine).length - 1 !== 1) {
+    throw new Error("补丁不变式校验失败：找不到唯一的 apiPeers 声明行，无法注入回环 peer。未做任何修改。");
+  }
+  const declRe = /^([ \t]*)const apiPeers = \/\* @__PURE__ \*\/ new Map\(\);/mu;
+  const declFind = declRe.exec(patched);
+  if (declFind === null) {
+    throw new Error("补丁不变式校验失败：apiPeers 声明行缩进匹配失败。未做任何修改。");
+  }
+  const declIndent = declFind[1];
+  patched = patched.replace(
+    declFind[0],
+    declFind[0] +
+      "\n" + declIndent + "const dshNasLoopbackPeer = ctx.connection.createPeer({ principal: { kind: \"owner\" } });" +
+      "\n" + declIndent + "ctx.effect(() => () => dshNasLoopbackPeer.dispose(), \"dsh-nas: loopback peer\");"
+  );
+  snapshotAndWrite(target, patched);
+  console.log(`[web-tokenless] 补丁已应用（v5 路径）: ${target}（dsh@${version}）`);
 }
 
 function doApply(info) {
